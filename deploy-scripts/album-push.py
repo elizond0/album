@@ -230,36 +230,78 @@ def _save_gates():
         pass
 
 
+def _gate_key() -> bytes:
+    """门禁票的签名密钥。与 _proof_key 分开一个用途标签，
+    免得把「发布凭证」拿去当「看图票」用（两者权限不同，必须互不可换）。"""
+    raw = load_secret() or "no-secret"
+    return hmac.new(raw.encode("utf-8"), b"album-gate-v2", hashlib.sha256).digest()
+
+
+def _gate_payload(ttl: float, kind: str) -> str:
+    return _b64u(json.dumps({"e": int((time.time() + ttl) * 1000), "k": kind},
+                            separators=(",", ":")).encode("utf-8"))
+
+
 def issue_gate(ttl: float, kind: str = "guest") -> str:
-    now = time.time()
-    for t in [t for t, g in _gates.items() if float((g or {}).get("exp") or 0) < now]:
-        _gates.pop(t, None)
-    while len(_gates) >= GATE_MAX:
-        _gates.pop(next(iter(_gates)), None)
-    tok = secrets.token_urlsafe(32)
+    """2026-12-02：改成**自证票**（与发布凭证同一套思路）。
+
+    原先这张票是「记账式」：签发时写进 _gates 内存 + gate-tokens.json，
+    校验时查账。账本和进程一旦不同步（写盘失败被 _save_gates 的
+    `except OSError: pass` 静默吞掉、或进程重启后读不回来），票就凭空失效，
+    而且现象和「票本来就没发」一模一样，极难查。
+
+    改成签名自证后：票 = base64url({"e":过期,"k":来历}) + "." + HMAC。
+    校验只需验签 + 看 exp，**不读内存、不读文件**，因此：
+      · 重启不掉线（这正是当初 gate-tokens.json 想解决却没解决好的事）
+      · 没有过期票堆积要清理
+      · 改代码后重启不再有「清空所有人票」的代价
+    """
     kind = "totp" if kind == "totp" else ("admin" if kind == "admin" else "guest")
-    _gates[tok] = {"exp": now + ttl, "kind": kind}
-    _save_gates()
-    return tok
+    payload = _gate_payload(ttl, kind)
+    sig = _b64u(hmac.new(_gate_key(), payload.encode("ascii"), hashlib.sha256).digest())
+    return payload + "." + sig
+
+
+def _gate_open(tok: str):
+    """校验并解出票的内容；无效返回 None。不碰 _gates。"""
+    if not tok or tok.count(".") != 1:
+        return None
+    payload, sig = tok.split(".", 1)
+    want = _b64u(hmac.new(_gate_key(), payload.encode("ascii", "ignore"),
+                          hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, want):
+        return None
+    try:
+        d = json.loads(_unb64u(payload))
+    except Exception:
+        return None
+    try:
+        if float(d.get("e") or 0) <= time.time() * 1000:
+            return None
+    except (TypeError, ValueError):
+        return None
+    kind = str(d.get("k") or "guest")
+    return {"e": float(d.get("e") or 0) / 1000.0,
+            "kind": kind if kind in ("totp", "admin", "guest") else "guest"}
 
 
 def check_gate(tok: str) -> bool:
-    if not tok:
-        return False
-    g = _gates.get(tok)
-    if not g:
-        return False
-    if float((g or {}).get("exp") or 0) < time.time():
-        _gates.pop(tok, None)
-        _save_gates()
-        return False
-    return True
+    # 兼容期：老票（纯随机串、记在账本里）先查账本；新票走验签。
+    # 两边都没有就 401。等 12 小时后老票自然过期，这条账本分支可以删。
+    if tok and "." not in tok:
+        g = _gates.get(tok)
+        if g and float((g or {}).get("exp") or 0) >= time.time():
+            return True
+    return _gate_open(tok) is not None
 
 
 def gate_kind(tok: str) -> str:
     """投票的来历：totp（手机动态码/恢复码）、admin（管理员口令）或 guest（访客口令）。"""
-    g = _gates.get(tok)
-    return str((g or {}).get("kind") or "") if g else ""
+    if tok and "." not in tok:
+        g = _gates.get(tok)
+        return str((g or {}).get("kind") or "") if g else ""
+    d = _gate_open(tok)
+    return str((d or {}).get("kind") or "")
 
 
 # ---------- 动态码 TOTP（RFC 6238）----------
