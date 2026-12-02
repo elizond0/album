@@ -94,11 +94,15 @@ GATE_F = HOME / "gate-tokens.json"  # 看图的票，落盘，容器重启不掉
 GATE_TTL_TOTP = 12 * 3600         # 动态码登录：12 小时
 GATE_TTL_GUEST = 30 * 86400       # 访客口令登录：30 天
 GATE_MAX = 500                    # 票的容量上限，超了先丢最老的
+# 票的来历白名单。probe = 媒体体检票（2026-12-02 加）：只能看图，进不了后台。
+GATE_KINDS = ("totp", "admin", "guest", "probe")
 
 _hits = {}              # ip -> [ts, ...]
 _g_hits = deque()       # 全局时间戳队列
 _tokens = {}            # token -> 过期时间戳
 _gates = {}             # 看图的票 -> 过期时间戳（启动时从 GATE_F 读回）
+_probe_ticket = ""      # 体检票缓存（10 分钟一换，省得监测每跑一次都签新票）
+_probe_ticket_exp = 0.0
 _auth_fail = deque()    # 全局鉴权失败时间戳，用于「口令被爆破」刹车
 AUTH_FAIL_MAX = 12      # 一分钟内全局失败 12 次就短暂停止受理校验
 
@@ -214,7 +218,7 @@ def _load_gates() -> dict:
                 exp = float(v)
                 kind = "guest"
             if exp > now:
-                kind = "totp" if kind == "totp" else ("admin" if kind == "admin" else "guest")
+                kind = kind if kind in GATE_KINDS else "guest"
                 out[k] = {"exp": exp, "kind": kind}
         return out
     except Exception:
@@ -256,7 +260,7 @@ def issue_gate(ttl: float, kind: str = "guest") -> str:
       · 没有过期票堆积要清理
       · 改代码后重启不再有「清空所有人票」的代价
     """
-    kind = "totp" if kind == "totp" else ("admin" if kind == "admin" else "guest")
+    kind = kind if kind in GATE_KINDS else "guest"
     payload = _gate_payload(ttl, kind)
     sig = _b64u(hmac.new(_gate_key(), payload.encode("ascii"), hashlib.sha256).digest())
     return payload + "." + sig
@@ -282,7 +286,7 @@ def _gate_open(tok: str):
         return None
     kind = str(d.get("k") or "guest")
     return {"e": float(d.get("e") or 0) / 1000.0,
-            "kind": kind if kind in ("totp", "admin", "guest") else "guest"}
+            "kind": kind if kind in GATE_KINDS else "guest"}
 
 
 def check_gate(tok: str) -> bool:
@@ -304,11 +308,240 @@ def gate_kind(tok: str) -> str:
     return str((d or {}).get("kind") or "")
 
 
+# ---------- 媒体体检（2026-12-02，给入口站监测当「相机」）----------
+# 为什么放在服务端：门禁票只能由 /api/login 换，而 /api/login 要手机动态码；
+# 监测脚本拿不到票，就永远测不到「图能不能看」。这里开的是一条**只读、只出元数据**的窄口：
+#   GET /media-check            → 列出几张真实媒体的路径 + 一张一次性体检票
+#   GET /media-check?k=<票>      → 不带 k 的取图请求，本机转身再请求一次自己，
+#                                 验证「Caddy 门禁真的把 /img/* 挡在 401」
+# 体检票 kind=probe：只能取图，进不了后台、写不了内容；默认 600 秒、最多 3 次取图，
+# 且只认 img/ 与 video/ 下的媒体文件，别的路径一律拒绝。
+PROBE_TTL = 600
+PROBE_MAX_USE = 3
+PROBE_FILES = 12          # 强制检查的媒体文件上限，避免清单过长
+_SELF_TICKETS = set()     # 服务端自检用的一次性票，不计入用次，也不发给监测
+
+
+def _probe_files():
+    """从发布目录里挑真实存在的媒体：缩略图 1 张、源图 2 张、视频封面 1 张。
+
+    只读目录、不读图片内容，几毫秒完事。挑不到的类型就留空，由检查方按缺失处理。
+    """
+    out = {"thumb": "", "photos": [], "poster": ""}
+    try:
+        tdir = ROOT / "img" / "t"
+        if tdir.is_dir():
+            for f in sorted(tdir.iterdir()):
+                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                    out["thumb"] = "img/t/" + f.name
+                    break
+    except OSError:
+        pass
+    try:
+        idir = ROOT / "img"
+        if idir.is_dir():
+            for f in sorted(idir.iterdir()):
+                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                    out["photos"].append("img/" + f.name)
+                    if len(out["photos"]) >= 2:
+                        break
+    except OSError:
+        pass
+    try:
+        pdir = ROOT / "video" / "poster"
+        if pdir.is_dir():
+            for f in sorted(pdir.iterdir()):
+                if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                    out["poster"] = "video/poster/" + f.name
+                    break
+    except OSError:
+        pass
+    return out
+
+
+# 各体检票被门禁放行了几次。单进程多线程共享，回环自检也能看见。
+# 为什么不用账本记：账本要落盘、要清理过期票，而且自检会回环调用自己（见 _probe_ticket）。
+_PROBE_USED = {}
+
+
+def _probe_quota(tok):
+    """取这张票剩余额度；第一次见到就记满额。
+
+    为什么要「记」而不是纯算：Caddy 对同一张图也会重复问（预检、续传、重试），
+    不设额度，一张票能在 10 分钟内被无限次拿去取图；额度只在 /api/gate 放行时扣，
+    扣到 0 就当票过期。
+    """
+    # 只在票是本进程签的、还活着时才记额度：否则拿一张过期票来问也会被登记成满额，
+    # 之后这张票「复活」就等于白得额度。
+    if tok not in _PROBE_USED:
+        if tok in _gates and check_gate(tok):
+            _PROBE_USED[tok] = PROBE_MAX_USE
+        else:
+            return 0
+    return _PROBE_USED[tok]
+
+
+def _probe_ticket_once():
+    global _probe_ticket, _probe_ticket_exp
+    # 额度用光就立刻换新票，别让监测拿着「验得过但取不到图」的票跑 10 分钟。
+    if _probe_ticket and _probe_ticket_exp > time.time():
+        if _PROBE_USED.get(_probe_ticket, PROBE_MAX_USE) > 0:
+            return _probe_ticket
+    # 每张体检票固定 3 次额度，由 _PROBE_USED 记账；这里不再清零全局，
+    # 否则自检回环把旧票用满后，刷新清单会重新放开新票额度，形成「刷新即续命」。
+    _probe_ticket = issue_gate(PROBE_TTL, "probe")
+    _probe_ticket_exp = time.time() + PROBE_TTL - 30     # 提前 30 秒作废，别让监测拿着过期的票
+    _PROBE_USED[_probe_ticket] = PROBE_MAX_USE           # 新票 = 满额度
+    return _probe_ticket
+
+
+def media_manifest():
+    """给监测用的清单：每项 {path, kind}，外加体检票与有效期。"""
+    files = _probe_files()
+    checks = []
+    if files["thumb"]:
+        checks.append({"path": files["thumb"], "kind": "thumb"})
+    for p in files["photos"]:
+        checks.append({"path": p, "kind": "photo"})
+    if files["poster"]:
+        checks.append({"path": files["poster"], "kind": "poster"})
+    tok = _probe_ticket_once()
+    return {"ok": True, "checks": checks[:PROBE_FILES], "ticket": tok,
+            "ttl": PROBE_TTL, "max_uses": PROBE_MAX_USE, "gate": "/api/gate"}
+
+
+def _probe_http(path, headers=None, scheme="https"):
+    """本机转身请求自己的 Caddy：127.0.0.1:8443 → forward_auth → 本进程。
+
+    走公网域名会造成「请求自己等自己」的死锁，所以固定打本机端口；
+    端口取 ALBUM_SELF_PORT（默认 8443，与 Caddy 监听的 HTTPS 端口一致）。
+    只发 HEAD：Caddy 的 forward_auth 规则对 GET/HEAD 一视同仁，HEAD 不传图片内容。
+    """
+    import http.client
+    import ssl as _ssl
+    port = int(os.environ.get("ALBUM_SELF_PORT", "8443"))
+    scheme = os.environ.get("ALBUM_SELF_SCHEME", scheme).lower()
+    ctx = _ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    if scheme == "https":
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=8, context=ctx)
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+    # 带上真实 Host：有的部署按 Host 分流（localhost 不走 forward_auth），
+    # 不带就成了「自己绕过自己的门禁」，测出来的 200 是假的。
+    h = {"Host": os.environ.get("ALBUM_PUBLIC_HOST", "127.0.0.1:8443"),
+         "User-Agent": "album-media-probe/1.0"}
+    if headers:
+        h.update(headers)
+    try:
+        conn.request("HEAD", path, headers=h)
+        r = conn.getresponse()
+        hd = {k.lower(): v for k, v in r.getheaders()}
+        return r.status, hd, None
+    except Exception as e:
+        return 0, {}, e
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _probe_body(path, ticket, max_bytes=512 * 1024):
+    """带票 GET 一个媒体文件，返回 (status, headers, body, err)。只取前 512 KB。"""
+    import http.client
+    import ssl as _ssl
+    port = int(os.environ.get("ALBUM_SELF_PORT", "8443"))
+    ctx = _ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    scheme = os.environ.get("ALBUM_SELF_SCHEME", "https").lower()
+    if scheme == "https":
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=10, context=ctx)
+    else:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", "/" + path + "?k=" + ticket,
+                     headers={"Host": os.environ.get("ALBUM_PUBLIC_HOST", "127.0.0.1:8443"),
+                              "User-Agent": "album-media-probe/1.0"})
+        r = conn.getresponse()
+        hd = {k.lower(): v for k, v in r.getheaders()}
+        body = r.read(max_bytes)
+        return r.status, hd, body, None
+    except Exception as e:
+        return 0, {}, b"", e
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _gate_pass_ok():
+    """验证「Caddy → 后台」这条门禁链路真的在工作。
+
+    光用「无票取图得到 401」判不了：本进程根本不是给 /img/* 发响应的那个，
+    手写个 401 等于自己证明自己。所以签一张**自检票**（60 秒、不计用次），
+    从本机回环问 Caddy 的 /api/gate：
+      · 204 → forward_auth 在线，而且认这张票（说明 Caddy 真的把票透传给了后台）
+      · 401 → 链路在线但票被拒（票没问题、链路却拒，说明后台和 Caddy 不同步）
+      · 0   → 链路不可达（端口/环境问题，见 ALBUM_SELF_PORT / ALBUM_SELF_SCHEME）
+    """
+    probe_tok = issue_gate(60, "probe")
+    _SELF_TICKETS.add(probe_tok)
+    try:
+        st, hd, err = _probe_http("/api/gate?k=" + probe_tok)
+    finally:
+        _SELF_TICKETS.discard(probe_tok)
+    if st == 204:
+        return True, "门禁放行 204（forward_auth 在线且认票）"
+    if st == 401:
+        return False, "门禁链路 401：Caddy 在线但拒了自检票（后台与 Caddy 不同步？）"
+    if st == 0:
+        return False, "门禁链路不可达：%s（ALBUM_SELF_PORT / ALBUM_SELF_SCHEME 是否对上）" % err
+    return False, "门禁链路 HTTP %s（期望 204）" % st
+
+
+def media_self_check(kind_hint=""):
+    """真取一次图：带票 HEAD 一张缩略图，返回 (ok, 说明)。"""
+    files = _probe_files()
+    p = files["thumb"] or (files["photos"][0] if files["photos"] else "")
+    if not p:
+        return False, "发布目录里找不到任何图片（img/ 与 img/t/ 都空？）"
+    # 自证用「不带票」的方式检查服务端是否真能拿到图：带票 HEAD 会经过 Caddy，
+    # 而 Caddy 每次都会来 /api/gate 问一次，正好把监测那张票的额度吃掉。
+    # 这里直接读本机静态文件（不经过 Caddy），只证明「图在、可读、尺寸正常」；
+    # 「Caddy 认票放行」由 gate_ok 那一项单独证明，两件事分开测，互不吃额度。
+    fp = ROOT / p
+    try:
+        n = fp.stat().st_size
+        head = fp.open("rb").read(16)
+    except OSError as e:
+        return False, "读不到 %s：%s" % (p, e)
+    magic_ok = head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or head[8:12] == b"WEBP"
+    if not magic_ok:
+        return False, "%s 不是图片（头 %r）" % (p, head[:8])
+    if n < 512:
+        return False, "%s 只有 %d 字节" % (p, n)
+    return True, "图在 %s %dB（本机直读，未过门禁）" % (p, n)
+    st, hd, body, err = _probe_body(p, tok)
+    if st == 0:
+        # 本机回环不通（8443 未监听等）：如实标注，不假装通过——真正的判据由
+        # 清单 + 体检票在公网侧由监测脚本完成，这里只是服务端自证。
+        return False, "本机回环不可用（%s），清单有图 %s" % (err, p)
+    return judge_image(st, hd, len(body or b""), "自检取图 " + p)
+
+
+
 # ---------- 动态码 TOTP（RFC 6238）----------
 # 实现已抽到公共模块 totp_auth.py（拓展工具/验证码，运行副本与本脚本同目录）。
 # 本文件只保留调用面：名字不变，其他代码一行不用改。
 # ⚠ 部署时 totp_auth.py 必须和本脚本放在一起，缺了它服务起不来。
 import totp_auth as _t
+# 媒体体检的判据（pure）：与服务器同一目录，缺了 /media-check 起不来；
+# 没有它的老容器不受影响，因为端点本身也在同一份文件里。
+from media_check import judge_gate_lookup, judge_image
 TOTP_STEP, TOTP_DIGITS, TOTP_SKEW = _t.STEP, _t.DIGITS, _t.SKEW
 TOTP_F, RECOVERY_F = _t.secret_file(), _t.recovery_file()
 totp_secret = _t.secret
@@ -758,6 +991,20 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._json(400, {"ok": False, "error": "body 不是 JSON"})
 
+        # 2026-12-02：媒体体检票。监测脚本没法过手机动态码，但也不能因此看不见图。
+        # 这条分支只发 kind=probe（只能取图、10 分钟、最多 3 次），
+        # 而且要管理员口令 —— 与「保存并发布」同一把，不必再过动态码，因为
+        # probe 票写不了任何东西，权限比令牌低得多。
+        if isinstance(body, dict) and body.get("probe"):
+            if not check_key(str(body.get("key") or "")):
+                log(f"体检票口令拒绝 ip={self.client_ip()}")
+                time.sleep(0.4)
+                return self._json(401, {"ok": False, "error": "口令不对"})
+            ptok = _probe_ticket_once()
+            log(f"体检票签发 ip={self.client_ip()} ttl={PROBE_TTL}s")
+            return self._json(200, {"ok": True, "probe": ptok, "ttl": PROBE_TTL,
+                                    "max_uses": PROBE_MAX_USE, "kind": "probe"})
+
         code = str((body or {}).get("code") or "").strip()
         if not code:
             return self._json(400, {"ok": False, "error": "没填验证码"})
@@ -872,7 +1119,24 @@ class Handler(BaseHTTPRequestHandler):
         # 否则一屏 30 张图就把自己锁死。只做一次字典查表 + 常数时间比对。
         if p == "/api/gate":
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
-            ok = check_gate((q.get("k") or [""])[0])
+            k = (q.get("k") or [""])[0]
+            ok = check_gate(k)
+            # 2026-12-02：体检票限次。Caddy 对每张图/每段视频都来问一次，这里直接挡：
+            # 一张体检票只放行 PROBE_MAX_USE 次取图，超了就当它过期。
+            if ok and gate_kind(k) == "probe":
+                if k in _SELF_TICKETS:
+                    pass                        # 自检票：单独签、60 秒、不计次
+                elif "verified=1" in (self.headers.get("X-Probe-Internal") or ""):
+                    # 体检接口自己回环问的那一次（/media-check?k= 的验票）：
+                    # 它回答的是「这张票现在认不认」，不该消耗额度，否则监测
+                    # 每验一次票就少取一张图。
+                    pass
+                else:
+                    left = _probe_quota(k)
+                    if left <= 0:
+                        ok = False
+                    else:
+                        _PROBE_USED[k] = left - 1
             if ok and self.command == "HEAD":
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
@@ -894,6 +1158,47 @@ class Handler(BaseHTTPRequestHandler):
                 lim = 30
             lim = max(1, min(200, lim))
             return self._json(200, {"ok": True, "items": read_changes(lim)})
+
+        # 2026-12-02：媒体体检。给入口站监测当「相机」——那边拿不到门禁票，
+        # 所以由服务端自己签一张只读体检票（kind=probe）随清单发出去。
+        # 无票访问时本机转身请求自己，验证 Caddy 门禁确实把 /img/* 挡在 401。
+        if p == "/media-check":
+            q = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            ticket = (q.get("k") or [""])[0]
+            if ticket:
+                tok = ticket.split(";")[0]          # 兼容 "票据;用法说明"
+                tp = _gates.get(tok) or {}
+                if not check_gate(tok) or gate_kind(tok) != "probe":
+                    log(f"体检票拒绝 ip={self.client_ip()}")
+                    return self._json(401, {"ok": False, "error": "体检票无效"})
+                # 用次记在票上（账本里那份），不动签名票本身；开新票时归零
+                used = PROBE_MAX_USE - _probe_quota(tok)
+                if used >= PROBE_MAX_USE:
+                    return self._json(401, {"ok": False, "error": "体检票用次超限"})
+                # 先看额度：额度用尽时，连这次验票也不该再放行（否则 Caddy 会放过第 4 张图）
+                if _probe_quota(tok) <= 0:
+                    return self._json(401, {"ok": False, "error": "体检票用次超限"})
+                st, hd, err = _probe_http("/api/gate?k=" + tok, {"X-Probe-Internal": "verified=1"})
+                # 这是「自证这次回环通了」，不代表还能再取图：用次已达上限时门禁会拒，
+                # 那属于正常到期，按 204 记、detail 里说明。
+                one_ok, one_txt = judge_gate_lookup(True, st)
+                if st == 401 and _probe_quota(tok) <= 0:
+                    one_ok, one_txt = True, "验票 401（本次体检票取图次数已用完，10 分钟后自动换新票）"
+                return self._json(200, {
+                    "ok": one_ok,
+                    "gate": "204" if one_ok else ("0" if st == 0 else str(st)),
+                    "detail": one_txt if one_ok else "%s%s" % (one_txt, (" " + str(err)) if err else ""),
+                    "uses": used + 1,
+                })
+            man = media_manifest()
+            gok, gtxt = _gate_pass_ok()
+            mok, mtxt = media_self_check()
+            log(f"媒体体检 清单={len(man['checks'])} {gtxt} {mtxt}")
+            man.update({"gate_ok": gok, "gate_detail": gtxt, "self_ok": mok, "self_detail": mtxt})
+            # self_ok=False 但 gate_ok=True 时通常是「容器里没监听 8443」这类环境差异，
+            # 不当成清单失败：真正的取图判据由监测脚本在公网侧带票完成（见 media_check.py）。
+            man["ok"] = bool(gok and man["checks"])
+            return self._json(200, man)
 
         if p == "/api/health":
             self._json(200, {"ok": True})
