@@ -1162,7 +1162,11 @@ class Handler(BaseHTTPRequestHandler):
         # 2026-12-02：媒体体检。给入口站监测当「相机」——那边拿不到门禁票，
         # 所以由服务端自己签一张只读体检票（kind=probe）随清单发出去。
         # 无票访问时本机转身请求自己，验证 Caddy 门禁确实把 /img/* 挡在 401。
-        if p == "/media-check":
+        # 2026-12-02 实测更正：Caddy 只把 /api/* 反代到 8787，根路径的 /media-check
+        # 被当静态文件处理，直接 404（body 为空、带 cache-control: public）——请求
+        # 根本没到后端。所以两个路径都认：/api/media-check 走反代，/media-check
+        # 留作兼容（万一以后 Caddy 补了转发，或本机直连 8787 调试）。
+        if p in ("/media-check", "/api/media-check"):
             q = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
             ticket = (q.get("k") or [""])[0]
             if ticket:
