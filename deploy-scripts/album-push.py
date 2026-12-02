@@ -317,7 +317,10 @@ def gate_kind(tok: str) -> str:
 # 体检票 kind=probe：只能取图，进不了后台、写不了内容；默认 600 秒、最多 3 次取图，
 # 且只认 img/ 与 video/ 下的媒体文件，别的路径一律拒绝。
 PROBE_TTL = 600
-PROBE_MAX_USE = 3
+# 2026-12-02 实测修正：监测一轮要取 1 缩略图 + 2 源图 + 1 封面 = 4 张，
+# 原来给 3 次，第 4 张（封面）必 401——监测会稳定报红，而且看起来像「票不对」。
+# 给 6 次：4 张够用，另留 2 次余量给手工复验（验票本身走 X-Probe-Internal，不占额）。
+PROBE_MAX_USE = 6
 PROBE_FILES = 12          # 强制检查的媒体文件上限，避免清单过长
 _SELF_TICKETS = set()     # 服务端自检用的一次性票，不计入用次，也不发给监测
 
@@ -424,28 +427,43 @@ def _probe_http(path, headers=None, scheme="https"):
     ctx = _ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = _ssl.CERT_NONE
-    if scheme == "https":
-        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=8, context=ctx)
-    else:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
     # 带上真实 Host：有的部署按 Host 分流（localhost 不走 forward_auth），
     # 不带就成了「自己绕过自己的门禁」，测出来的 200 是假的。
     h = {"Host": os.environ.get("ALBUM_PUBLIC_HOST", "127.0.0.1:8443"),
          "User-Agent": "album-media-probe/1.0"}
     if headers:
         h.update(headers)
-    try:
-        conn.request("HEAD", path, headers=h)
-        r = conn.getresponse()
-        hd = {k.lower(): v for k, v in r.getheaders()}
-        return r.status, hd, None
-    except Exception as e:
-        return 0, {}, e
-    finally:
+
+    def _one(sch):
+        if sch == "https":
+            conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=8, context=ctx)
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
         try:
-            conn.close()
-        except Exception:
-            pass
+            conn.request("HEAD", path, headers=h)
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, None
+        except Exception as e:
+            return 0, {}, e
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    st, hd, err = _one(scheme)
+    # 2026-12-02 实测修正：Caddy 在 8443 上跑的是**明文 HTTP** 时，HTTPS 握手会抛
+    # `[SSL: WRONG_VERSION_NUMBER] wrong version number`，自检就永远判死——
+    # 线上实测就是这样：取图 206 全通，唯独 gate_ok=false 把媒体项整项拖红。
+    # 靠环境变量 ALBUM_SELF_SCHEME 纠正是运维负担，而且「没配就红」本身是假故障。
+    # 这里改成自适应：握手报 SSL 类错误就换另一种 scheme 再试一次，谁通用谁。
+    txt = str(err or "")
+    if st == 0 and ("SSL" in txt or "WRONG_VERSION" in txt or "CERTIFICATE" in txt):
+        alt = "http" if scheme == "https" else "https"
+        st2, hd2, err2 = _one(alt)
+        if st2 != 0:
+            return st2, hd2, err2
+    return st, hd, err
 
 
 def _probe_body(path, ticket, max_bytes=512 * 1024):
