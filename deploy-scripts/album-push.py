@@ -1219,6 +1219,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._op("run")
         if p == "/api/save-file":
             return self._save_file()
+        # 2026-12-02：入口站「探测完成 → 确认写入」。前端从 v1.11 就调这个口，
+        # 后端一直没实现，所以页面永远提示 not found（不是动态码的问题）。
+        if p == "/api/manual-probe":
+            return self._manual_probe()
         if p != "/api/save":
             return self._json(404, {"ok": False, "error": "not found"})
 
@@ -1383,6 +1387,160 @@ class Handler(BaseHTTPRequestHandler):
         log(f"smzdm {path} 提交成功 commit={commit[:7]} words={len(clean)} ip={self.client_ip()}")
         return self._json(200, {"ok": True, "words": len(clean),
                                 "commit": commit, "path": path})
+
+# -*- coding: utf-8 -*-
+# /api/manual-probe 的落码段：插到 album-push.py 的 Handler 里
+# 位置：放在 def _save_file 之后、def log_message 之前
+
+    # ── 手动监测记录提交（入口站 → 写进 tools-hub）────────────────────────
+    # 为什么需要：入口站「探测完成」后要能把 13 项结果留档，否则只有本地跑脚本
+    # 才有记录，手机上点一遍等于白跑。前端从 v1.11 起就在 POST /api/manual-probe，
+    # 但后端一直没实现（2026-12-02 核对提交历史确认），页面永远提示 not found。
+    #
+    # 鉴权与 /api/save 同一套：_ok_admin() = 后台票 / 动态码票 / 口令+动态码。
+    # 前端在 body 里带 code（动态码），这里先拿它换一张票再用——这样前端不用
+    # 先登录。code 换票失败**不直接拒**：同一个浏览器可能已经拿着有效的
+    # X-Admin-Auth（进门时换过票），那条路优先。
+    HUB_REPO = "elizond0/tools-hub"
+    HUB_INDEX_KEEP = 60          # 索引只留最近 60 条，记录文件本身全留
+
+    def _hub_manual_code_ok(self, code: str) -> bool:
+        """用动态码换一次后台票，成功就把票塞回请求头，后续 _ok_admin() 直接认。
+        只在浏览器还没带 X-Admin-Auth 时才调，避免把一次性的动态码重复消费。"""
+        if not code:
+            return False
+        if not (totp_enabled() and (check_totp(code) or check_recovery(code))):
+            return False
+        self.headers["X-Admin-Auth"] = issue_token()   # 本次请求自用，不落盘不返回
+        return True
+
+    @staticmethod
+    def _hub_manual_index():
+        """索引路径放方法里而不是类属性：模块里没有 import re 的旧部署也不会
+        因为类属性求值炸在 import 阶段。"""
+        return "data/manual/index.json"
+
+    def _hub_put(self, path: str, content: bytes, message: str, sha: str = ""):
+        """PUT 一个文件到 tools-hub，返回 commit sha。异常由调用方接。"""
+        payload = {
+            "message": message,
+            "content": base64.b64encode(content).decode(),
+            "branch": BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+        # gh() 是返回 (status, json) 的；这里要 json，不能把元组当结果用
+        _st, r = gh(f"/contents/{path}", "PUT", payload, timeout=120, repo=self.HUB_REPO)
+        return (r.get("commit") or {}).get("sha", "")
+
+    def _manual_probe(self):
+        if self.limited():
+            return self._json(429, {"ok": False, "error": "太频繁了，等一下再试"})
+
+        n = int(self.headers.get("Content-Length") or 0)
+        if n <= 0 or n > MAX_BODY:
+            return self._json(413, {"ok": False, "error": f"体积异常（{n} 字节）"})
+        try:
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return self._json(400, {"ok": False, "error": "body 不是 JSON"})
+        if not isinstance(body, dict):
+            return self._json(400, {"ok": False, "error": "顶层必须是对象"})
+
+        # 先看浏览器是不是已经带着票；没有才用动态码换
+        if not check_token(self.headers.get("X-Admin-Auth", "")):
+            self._hub_manual_code_ok(str(body.get("code") or "").strip())
+        if not self._ok_admin():
+            note_fail()
+            log(f"手动记录鉴权拒绝 ip={self.client_ip()}")
+            time.sleep(0.4)
+            return self._json(401, {"ok": False, "error": "动态码不对"})
+
+        import re                                 # 局部导入：不动文件头的 import 段
+        rec = body.get("record")
+        if not isinstance(rec, dict):
+            return self._json(422, {"ok": False, "error": "record 必须是对象"})
+        date = str(rec.get("date") or "").strip()
+        summary = str(rec.get("summary") or "").strip()
+        results = rec.get("results")
+        if not re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", date):
+            return self._json(422, {"ok": False, "error": "record.date 格式应为 YYYY-MM-DD HH:MM"})
+        if not re.match(r"^\d+/\d+$", summary):
+            return self._json(422, {"ok": False, "error": "record.summary 格式应为 通过数/总数"})
+        if not isinstance(results, list) or not results:
+            return self._json(422, {"ok": False, "error": "record.results 必须是非空数组"})
+        if len(results) > 60:
+            return self._json(422, {"ok": False, "error": f"results 条数异常（{len(results)}）"})
+
+        clean = []
+        for x in results:
+            if not isinstance(x, dict):
+                return self._json(422, {"ok": False, "error": "results 里每一项必须是对象"})
+            clean.append({
+                "item": str(x.get("item") or "")[:120],
+                "ok": bool(x.get("ok")),
+                "detail": str(x.get("detail") or "")[:600],
+            })
+        good = sum(1 for x in clean if x["ok"])
+        summary = f"{good}/{len(clean)}"           # 以后端算出来的为准，防前端口误
+
+        # 文件名用前端给的 minute 精度再补秒，避免同一分钟重测互相覆盖
+        stamp = date.replace("-", "").replace(":", "").replace(" ", "-")
+        path = f"data/manual/{stamp}{int(time.time()) % 60:02d}.json"
+        doc = {
+            "date": date,
+            "summary": summary,
+            "source": "manual",
+            "results": clean,
+        }
+        content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+        commit = ""
+        try:
+            commit = self._hub_put(path, content,
+                                   f"manual: 手动监测 {date} {summary}")
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = json.loads(e.read().decode()).get("message", "")
+            except Exception:
+                pass
+            log(f"手动记录提交失败 HTTP {e.code} {detail}")
+            return self._json(409 if e.code == 409 else 502,
+                              {"ok": False, "error": f"GitHub 返回 {e.code}：{detail}"})
+        except Exception as e:
+            log(f"手动记录提交异常: {type(e).__name__}: {e}")
+            return self._json(502, {"ok": False, "error": "连不上 GitHub"})
+
+        # 索引：写不进不算失败（记录本身已经落地，日志页下次自动补），前端会提示
+        indexed = False
+        try:
+            s, j = gh(f"/contents/{self._hub_manual_index()}?ref={BRANCH}", repo=self.HUB_REPO)
+            sha = j.get("sha") if s == 200 else ""
+            old = []
+            if sha:
+                try:
+                    old = json.loads(base64.b64decode(j.get("content") or "").decode("utf-8"))
+                except Exception:
+                    old = []
+            if not isinstance(old, list):
+                old = []
+            item = {"path": path, "date": date, "summary": summary, "source": "manual"}
+            rows = [r for r in old if isinstance(r, dict) and r.get("path") != path]
+            rows.insert(0, item)                   # 新的在最前，日志页按顺序读
+            rows = rows[:self.HUB_INDEX_KEEP]
+            idx = (json.dumps(rows, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self._hub_put(self._hub_manual_index(), idx,
+                          f"manual: 索引 +{date} {summary}", sha)
+            indexed = True
+        except Exception as e:
+            log(f"手动记录索引更新失败（不影响本次写入）: {type(e).__name__}: {e}")
+
+        log(f"手动记录提交成功 {path} {summary} commit={commit[:7]} 索引={indexed} ip={self.client_ip()}")
+        # 顺手发一张 proof：前端后续再写不用重复摸手机（与 /api/login 同一逻辑）
+        return self._json(200, {"ok": True, "summary": summary,
+                                "commit": commit[:7], "indexed": indexed,
+                                "proof": make_proof()})
 
     def log_message(self, fmt, *args):        # 别把默认访问日志刷进 journal
         pass
