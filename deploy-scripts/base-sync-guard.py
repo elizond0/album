@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-相册隧道地址追平守卫 · base-sync-guard.py（NAS 相册容器版，v1.0 · 2026-12-02）
+相册隧道地址追平守卫 · base-sync-guard.py（NAS 相册容器版，v1.1 · 2026-12-02）
 =====================================================================
 背景（2026-12-02 实测）：线上 base.json 的 `updated` 从 12-01 21:07 起停跳 11 小时，
 但隧道本身 /api/health 正常。按《相册展示/部署必读》§验收 "地址自愈"，updated 应每 5 分钟
@@ -9,8 +9,14 @@
 换域名，无人追平地址文件，相册站全站失效（=《nas工具部署指引》§11.8 记录过的同类事故）。
 
 定位：不重造轮子。现有链路（cloudflared → cf-watchdog.sh 守护 → base-sync.sh --watch 300
-追平 base.json）保持不动，本守卫只做一件事：**盯住线上 updated 心跳，停跳就自动拉起
-base-sync**，拉起后仍追不平就写告警（留给监测页/人工）。
+追平 base.json）保持不动，本守卫只做一件事：**盯住心跳，死了就自动拉起 base-sync**，
+拉起后仍追不平就写告警（留给监测页/人工）。
+
+v1.1 判据修正（部署前自查发现）：GitHub 线上 base.json 只在**地址变化**时提交，长期不变
+是稳态而非故障；真正每 5 分钟跳动的是 **NAS 本地** /srv/pub/base.json（部署必读 §验收
+「地址自愈」原文）。故 v1.1 改为双判据：① 本地心跳停跳 >30min → base-sync 死亡 → 拉起 +
+复查本地；② 本地心跳活但本地 base 域名 ≠ 线上域名 → 推 GitHub 断链（多为 .gh_token 失效）
+→ 拉起 + 告警。
 
 自检命令（部署后）：
     tail -f /var/lib/tailscale/base-sync-guard.log     # 每 5 分钟一行 OK/STALE
@@ -31,6 +37,7 @@ import json, os, subprocess, sys, time, urllib.request, ssl, datetime
 
 # ---- 可调参数 ----
 RAW_URL     = 'https://raw.githubusercontent.com/elizond0/album/main/base.json'
+LOCAL_BASE  = '/srv/pub/base.json'   # NAS 本地心跳文件（每 5 分钟被 base-sync 更新）
 BASE_SYNC   = '/var/lib/tailscale/base-sync.sh'
 WATCH_ARG   = '--watch 300'
 LOG_PATH    = '/var/lib/tailscale/base-sync-guard.log'
@@ -56,10 +63,18 @@ def log(msg):
 
 
 def fetch_state():
-    """线上 base.json 现状：返回 (updated_str, base_addr) 或抛异常。"""
+    """
+线上 base.json 现状：返回 (updated_str, base_addr) 或抛异常。"""
     req = urllib.request.Request(RAW_URL + '?t=' + str(time.time()), headers=UA)
     with urllib.request.urlopen(req, timeout=20, context=CTX) as r:
         j = json.loads(r.read().decode('utf-8'))
+    return j.get('updated', ''), (j.get('base') or '').rstrip('/')
+
+
+def local_state():
+    """NAS 本地 /srv/pub/base.json：返回 (updated_str, base_addr) 或抛异常。"""
+    with open(LOCAL_BASE, encoding='utf-8') as f:
+        j = json.load(f)
     return j.get('updated', ''), (j.get('base') or '').rstrip('/')
 
 
@@ -106,41 +121,52 @@ def restart_base_sync():
 
 
 def check_once(autofix=True):
-    """单次检查。返回 (state, action)。state: OK / STALE_FIXED / STALE_UNFIXED / RAW_ERR / TUNNEL_DOWN"""
+    """单次检查（v1.1 双判据）。state: OK / STALE_FIXED / STALE_UNFIXED / RAW_ERR / LOCAL_ERR / TUNNEL_DOWN
+    ① 本地心跳停跳 >30min → base-sync 死 → 拉起，复查**本地** updated；
+    ② 本地活但本地域名 != 线上域名 → 推 GitHub 断链（token 失效特征）→ 拉起 + 告警。"""
+    # ---- ① 本地心跳（真判据）----
     try:
-        updated, base = fetch_state()
+        lupd, lbase = local_state()
     except Exception as e:
-        log('⚠ 线上 base.json 读取失败：%s: %s' % (type(e).__name__, e))
-        return 'RAW_ERR', 'none'
-    age = updated_age_seconds(updated)
-    if age >= 0 and age <= STALE_SECONDS:
+        log('⚠ 本地 %s 读取失败：%s: %s' % (LOCAL_BASE, type(e).__name__, e))
+        return 'LOCAL_ERR', 'none'
+    lage = updated_age_seconds(lupd)
+    if lage < 0 or lage > STALE_SECONDS:
+        if not tunnel_alive(lbase):
+            log('⚠ 本地心跳停跳（updated=%s）且隧道 /api/health 不通——cf-watchdog 工况，guard 只记录' % lupd)
+            return 'TUNNEL_DOWN', 'none'
+        log('⚠ 本地心跳停跳：updated=%s（距今 %.0f 分钟 > %d 分钟），隧道存活、base-sync 疑似死亡（ps 存在=%s）'
+            % (lupd, (lage if lage >= 0 else -1) / 60, STALE_SECONDS // 60, base_sync_running()))
+        if not autofix:
+            return 'STALE_UNFIXED', 'dry-run'
+        restart_base_sync()
+        log('等待 %ds 后复查本地心跳……' % RECHECK_AFTER)
+        time.sleep(RECHECK_AFTER)
+        try:
+            lupd2, _ = local_state()
+            lage2 = updated_age_seconds(lupd2)
+            if 0 <= lage2 <= STALE_SECONDS:
+                log('✅ 自愈成功：本地心跳已恢复（updated=%s）' % lupd2)
+                return 'STALE_FIXED', 'restart'
+            log('❌ 自愈未生效：本地心跳仍停跳（%s）——需人工核查 %s 与 base-sync.log' % (lupd2, BASE_SYNC))
+            return 'STALE_UNFIXED', 'restart'
+        except Exception as e:
+            log('❌ 复查失败：%s: %s' % (type(e).__name__, e))
+            return 'STALE_UNFIXED', 'restart'
+
+    # ---- ② 追平断链（本地活、线上没跟上）----
+    try:
+        _, rbase = fetch_state()
+    except Exception as e:
+        log('⚠ 线上 base.json 读取失败（本地心跳正常，单次可忽略）：%s: %s' % (type(e).__name__, e))
         return 'OK', 'none'
-
-    # 心跳停跳或时间解析失败
-    health = tunnel_alive(base)
-    if not health:
-        log('⚠ 隧道 /api/health 也不通（base=%s）——这是 cf-watchdog 的工况，guard 不越界，只记录' % base)
-        return 'TUNNEL_DOWN', 'none'
-
-    log('⚠ 心跳停跳：updated=%s（距今 %.0f 分钟 > 阈值 %d 分钟），隧道存活、base-sync 疑似死亡（ps 存在=%s）'
-        % (updated, (age if age >= 0 else -1) / 60, STALE_SECONDS // 60, base_sync_running()))
-    if not autofix:
-        return 'STALE_UNFIXED', 'dry-run'
-    restart_base_sync()
-    log('等待 %ds 后复查……' % RECHECK_AFTER)
-    time.sleep(RECHECK_AFTER)
-    try:
-        updated2, _ = fetch_state()
-        age2 = updated_age_seconds(updated2)
-        if 0 <= age2 <= STALE_SECONDS:
-            log('✅ 自愈成功：updated 已追平（%s）' % updated2)
-            return 'STALE_FIXED', 'restart'
-        log('❌ 自愈未生效：updated 仍停跳（%s）——base-sync.sh 自身故障（token 失效/脚本损坏），需人工核查 %s 与其日志'
-            % (updated2, BASE_SYNC))
+    if lbase and rbase and lbase != rbase:
+        log('⚠ 追平断链：本地 base=%s != 线上 base=%s（本地心跳活）——base-sync 推 GitHub 失败，多为 .gh_token 失效' % (lbase, rbase))
+        if not autofix:
+            return 'STALE_UNFIXED', 'dry-run'
+        restart_base_sync()
         return 'STALE_UNFIXED', 'restart'
-    except Exception as e:
-        log('❌ 复查读取失败：%s: %s' % (type(e).__name__, e))
-        return 'STALE_UNFIXED', 'restart'
+    return 'OK', 'none'
 
 
 def main():
