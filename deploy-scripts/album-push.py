@@ -1347,6 +1347,21 @@ class Handler(BaseHTTPRequestHandler):
         "block": ("elizond0/smzdm-daily", "blocklist.txt", "屏蔽词表"),
     }
 
+    def _put_smzdm_file(self, repo: str, file_path: str, content: bytes,
+                        label: str) -> str:
+        """把同一份词表PUT到指定路径，返回提交sha。"""
+        s, j = gh(f"/contents/{file_path}?ref={BRANCH}", repo=repo)
+        sha = j.get("sha") if s == 200 else None
+        payload = {
+            "message": now_cn(f"smzdm: 更新{label}（%Y-%m-%d %H:%M）"),
+            "content": base64.b64encode(content).decode(),
+            "branch": BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+        s, r = gh(f"/contents/{file_path}", "PUT", payload, timeout=120, repo=repo)
+        return (r.get("commit") or {}).get("sha", "")
+
     def _save_file(self):
         if self.limited():
             return self._json(429, {"ok": False, "error": "太频繁了，等一下再试"})
@@ -1381,18 +1396,10 @@ class Handler(BaseHTTPRequestHandler):
                 clean.append(x)
         content = ("\n".join(clean) + "\n").encode("utf-8")
 
+        mirror_path = f"docs/{path}"
         try:
-            s, j = gh(f"/contents/{path}?ref={BRANCH}", repo=repo)
-            sha = j.get("sha") if s == 200 else None
-            payload = {
-                "message": now_cn(f"smzdm: 更新{label}（%Y-%m-%d %H:%M）"),
-                "content": base64.b64encode(content).decode(),
-                "branch": BRANCH,
-            }
-            if sha:
-                payload["sha"] = sha
-            s, r = gh(f"/contents/{path}", "PUT", payload, timeout=120, repo=repo)
-            commit = (r.get("commit") or {}).get("sha", "")
+            commit = self._put_smzdm_file(repo, path, content, label)
+            docs_commit = self._put_smzdm_file(repo, mirror_path, content, label)
         except urllib.error.HTTPError as e:
             detail = ""
             try:
@@ -1401,14 +1408,20 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             code = 409 if e.code == 409 else 502
             log(f"smzdm 提交失败 HTTP {e.code} {detail}")
-            return self._json(code, {"ok": False, "error": f"GitHub 返回 {e.code}：{detail}"})
+            return self._json(code, {"ok": False,
+                                     "error": f"GitHub 返回 {e.code}：{detail}",
+                                     "primary_commit": commit if 'commit' in locals() else ""})
         except Exception as e:
             log(f"smzdm 提交异常: {type(e).__name__}: {e}")
-            return self._json(502, {"ok": False, "error": "连不上 GitHub"})
+            return self._json(502, {"ok": False, "error": "连不上 GitHub",
+                                    "primary_commit": commit if 'commit' in locals() else ""})
 
-        log(f"smzdm {path} 提交成功 commit={commit[:7]} words={len(clean)} ip={self.client_ip()}")
+        log(f"smzdm {path} 提交成功 commit={commit[:7]} docs={docs_commit[:7]} "
+            f"words={len(clean)} ip={self.client_ip()}")
         return self._json(200, {"ok": True, "words": len(clean),
-                                "commit": commit, "path": path})
+                                "commit": commit, "path": path,
+                                "docs_commit": docs_commit,
+                                "mirrors": {path: commit, mirror_path: docs_commit}})
 
 # -*- coding: utf-8 -*-
 # /api/manual-probe 的落码段：插到 album-push.py 的 Handler 里
